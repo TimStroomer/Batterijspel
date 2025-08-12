@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Batterijspel — Energietrading</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:#f4f6fb;margin:0;padding:20px;color:#0b1b2b}
+    .card{background:white;border-radius:12px;padding:18px;box-shadow:0 6px 18px rgba(0,0,0,0.08);max-width:900px;margin:18px auto}
+    h1{margin:0 0 8px;font-size:20px}
+    .small{font-size:13px;color:#4b5563}
+    .center{text-align:center}
+    button{background:#0b66ff;color:white;border:none;padding:10px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+    button.secondary{background:#eef2ff;color:#0b1b2b}
+    .status{display:flex;gap:12px;flex-wrap:wrap}
+    .badge{background:#eef2ff;padding:6px 10px;border-radius:999px;font-weight:600}
+    .log{background:#fbfdff;border-radius:8px;padding:10px;margin-top:10px;font-size:13px;white-space:pre-wrap}
+  </style>
+</head>
+<body>
+  <div class="card" id="joinScreen">
+    <h1>Batterijspel</h1>
+    <p class="small">Scan de QR-code of voer je naam in om mee te doen.</p>
+    <div class="center"><img id="qrCode" alt="QR code" /></div>
+    <input id="playerName" placeholder="Bijv. Tim" />
+    <div style="margin-top:12px">
+      <button id="startBtn">Start spel</button>
+      <button id="demoBtn" class="secondary">Start demo</button>
+    </div>
+  </div>
+
+  <div class="card" id="introScreen" style="display:none">
+    <h1>Uitleg</h1>
+    <p>Je speelt als een batterij-operator. Elke ronde (een uur) krijg je een scenario dat hint naar de marktsituatie. Je kunt 50% van je batterij opladen of ontladen, of niets doen. Je start met 50% (1.00 MWh) en een laad-/ontlaadvermogen van 1.00 MWh per actie. Na 7 rondes wordt je saldo verrekend met huur (€1000). In de laatste ronde moet je eindigen met 50% voor een eerlijke vergelijking.</p>
+    <button id="beginGame">Begin ronde 1</button>
+  </div>
+
+  <div class="card" id="gameScreen" style="display:none">
+    <h1>Ronde <span id="roundNum">1</span> / 7</h1>
+    <div class="small">Speler: <strong id="playerDisplay"></strong></div>
+    <div class="status">
+      <div class="badge">Batterij: <span id="socPct">50%</span> (<span id="socMWh">1.00</span> MWh)</div>
+      <div class="badge">Saldo: € <span id="balance">0.00</span></div>
+      <div class="badge">Vermogen: 1.00 MWh per actie</div>
+    </div>
+    <hr />
+    <div class="small" id="scenarioText"></div>
+    <div style="margin-top:12px">
+      <button id="chargeBtn">Laden (+50%)</button>
+      <button id="dischargeBtn">Ontladen (-50%)</button>
+      <button id="idleBtn">Niets doen</button>
+    </div>
+    <div class="log" id="roundLog"></div>
+  </div>
+
+  <div class="card" id="summaryScreen" style="display:none">
+    <h1>Eindscore</h1>
+    <table style="width:100%;border-collapse:collapse;">
+      <thead>
+        <tr style="background:#eef2ff;">
+          <th style="border:1px solid #ccc;padding:6px;text-align:center;">Ronde</th>
+          <th style="border:1px solid #ccc;padding:6px;text-align:center;">Jouw keuze</th>
+          <th style="border:1px solid #ccc;padding:6px;text-align:center;">Resultaat (€)</th>
+          <th style="border:1px solid #ccc;padding:6px;text-align:center;">Optimale keuze</th>
+        </tr>
+      </thead>
+      <tbody id="summaryTableBody"></tbody>
+    </table>
+    <p style="margin-top:15px;font-weight:700;">Saldo na huur (€1000): € <span id="finalBalance"></span></p>
+    <button id="playAgain" class="secondary">Bekijk leaderboard</button>
+  </div>
+
+  <div class="card" id="leaderboardScreen" style="display:none">
+    <h1>Highscores</h1>
+    <ul id="leaderboardList"></ul>
+    <button id="backToJoin">Terug naar start</button>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
+  <script>
+    const CAPACITY_MWH = 2.0;
+    const STEP_MWH = 1.0; // 50% van batterij
+    const CAPACITY_STEPS = CAPACITY_MWH / STEP_MWH + 1; // 3 stappen: 0,1,2
+    const ROUNDS = 7;
+    const RENT_EURO = 1000.0;
+
+    const SCENARIOS = [
+      {price: -20, hint: "Komend uur waait het hard waardoor windenergie sterk toeneemt."},
+      {price: 5, hint: "Komend uur is het rustig en stabiel op de markt."},
+      {price: 80, hint: "Komend uur stijgt de vraag door kou, wat voor drukte op het net zorgt."},
+      {price: 15, hint: "Komend uur geen bijzondere gebeurtenissen, alles loopt normaal."},
+      {price: 120, hint: "Komend uur is er een noodafroep vanwege uitval van een grote centrale."},
+      {price: -10, hint: "Komend uur schijnt de zon volop en produceren zonnepanelen veel stroom."},
+      {price: 50, hint: "Laatste uur met vaste prijs om de batterij in balans te brengen."}
+    ];
+
+    let state = {
+      player: null,
+      socSteps: 1, // start op 50% = 1.00 MWh
+      balance: 0.0,
+      round: 0,
+      log: []
+    };
+
+    const fmt = n => Number(n).toFixed(2);
+    const el = id => document.getElementById(id);
+
+    function startIntro(name) {
+      state.player = name || 'Gast';
+      el('joinScreen').style.display = 'none';
+      el('introScreen').style.display = 'block';
+    }
+
+    function startGame() {
+      state.socSteps = 1;
+      state.balance = 0;
+      state.round = 0;
+      state.log = [];
+      el('playerDisplay').textContent = state.player;
+      updateStatus();
+      el('roundLog').textContent = '';
+      el('introScreen').style.display = 'none';
+      el('gameScreen').style.display = 'block';
+      renderRound();
+    }
+
+    function updateStatus() {
+      const socPct = state.socSteps * (100 / (CAPACITY_STEPS - 1));
+      const socMWh = state.socSteps * STEP_MWH;
+      el('socPct').textContent = socPct + '%';
+      el('socMWh').textContent = fmt(socMWh);
+      el('balance').textContent = fmt(state.balance);
+    }
+
+    function renderRound() {
+      if (state.round >= ROUNDS) { return endGame(); }
+      el('roundNum').textContent = state.round + 1;
+      el('scenarioText').textContent = SCENARIOS[state.round].hint;
+
+      el('chargeBtn').disabled = state.socSteps >= (CAPACITY_STEPS - 1);
+      el('dischargeBtn').disabled = state.socSteps <= 0;
+    }
+
+    function playRound(action) {
+      const idx = state.round;
+      const price = SCENARIOS[idx].price;
+      let earnings = 0;
+
+      if (action === 'charge' && state.socSteps < (CAPACITY_STEPS - 1)) {
+        state.socSteps++;
+        earnings = -price * STEP_MWH;
+      } else if (action === 'discharge' && state.socSteps > 0) {
+        state.socSteps--;
+        earnings = price * STEP_MWH;
+      } else if (action === 'idle') {
+        earnings = 0;
+      } else {
+        earnings = 0;
+      }
+
+      state.balance += earnings;
+      state.round++;
+      const playerChoice = action === 'charge' ? 'Laden' : action === 'discharge' ? 'Ontladen' : 'Niets';
+      const optimal = getOptimalChoice(idx);
+      const optimalText = optimal === 'charge' ? 'Laden' : optimal === 'discharge' ? 'Ontladen' : 'Niets';
+
+      state.log.push({
+        round: idx + 1,
+        choice: playerChoice,
+        result: earnings,
+        optimal: optimalText
+      });
+
+      updateStatus();
+      el('roundLog').textContent = state.log.map(l => 
+        `Ronde ${l.round}: Jij koos ${l.choice}, resultaat €${fmt(l.result)}, optimaal was ${l.optimal}`
+      ).join('\n');
+
+      if (state.round >= ROUNDS) {
+        endGame();
+      } else {
+        renderRound();
+      }
+    }
+
+    function getOptimalChoice(roundIdx) {
+      const price = SCENARIOS[roundIdx].price;
+      if (price > 0) return 'discharge';
+      if (price < 0) return 'charge';
+      return 'idle';
+    }
+
+    function endGame() {
+      // Je moet eindigen met 50% (socSteps=1) voor eerlijke vergelijking
+      if(state.socSteps !== 1) {
+        const diff = state.socSteps - 1;
+        // Om saldo eerlijk te houden, verreken het verschil met marktprijs laatste ronde
+        const lastPrice = SCENARIOS[ROUNDS-1].price;
+        state.balance -= diff * lastPrice * STEP_MWH;
+      }
+
+      // Huur aftrekken
+      state.balance -= RENT_EURO;
+
+      // Maak overzichtstabel
+      const tbody = el('summaryTableBody');
+      tbody.innerHTML = '';
+      state.log.forEach(l => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td style="border:1px solid #ccc;padding:6px;text-align:center;">${l.round}</td>
+          <td style="border:1px solid #ccc;padding:6px;text-align:center;">${l.choice}</td>
+          <td style="border:1px solid #ccc;padding:6px;text-align:center;">€${fmt(l.result)}</td>
+          <td style="border:1px solid #ccc;padding:6px;text-align:center;">${l.optimal}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+      el('finalBalance').textContent = fmt(state.balance);
+
+      el('gameScreen').style.display = 'none';
+      el('summaryScreen').style.display = 'block';
+
+      saveScore();
+    }
+
+    function saveScore() {
+      const scores = JSON.parse(localStorage.getItem('batterijspelScores') || '{}');
+      scores[state.player] = state.balance;
+      localStorage.setItem('batterijspelScores', JSON.stringify(scores));
+    }
+
+    function showLeaderboard() {
+      const scores = JSON.parse(localStorage.getItem('batterijspelScores') || '{}');
+      const list = el('leaderboardList');
+      list.innerHTML = '';
+
+      // Sorteer aflopend
+      const sortedPlayers = Object.entries(scores).sort((a,b) => b[1] - a[1]);
+      sortedPlayers.forEach(([player, score]) => {
+        const li = document.createElement('li');
+        li.textContent = `${player}: €${fmt(score)}`;
+        list.appendChild(li);
+      });
+
+      el('summaryScreen').style.display = 'none';
+      el('leaderboardScreen').style.display = 'block';
+    }
+
+    // Knoppen en events
+    el('startBtn').addEventListener('click', () => {
+      const name = el('playerName').value.trim();
+      if(!name) {
+        alert('Vul alsjeblieft een naam in.');
+        return;
+      }
+      startIntro(name);
+    });
+
+    el('demoBtn').addEventListener('click', () => startIntro('DemoSpeler'));
+
+    el('beginGame').addEventListener('click', () => startGame());
+
+    el('chargeBtn').addEventListener('click', () => playRound('charge'));
+    el('dischargeBtn').addEventListener('click', () => playRound('discharge'));
+    el('idleBtn').addEventListener('click', () => playRound('idle'));
+
+    el('playAgain').addEventListener('click', () => {
+      showLeaderboard();
+    });
+
+    el('backToJoin').addEventListener('click', () => {
+      el('leaderboardScreen').style.display = 'none';
+      el('joinScreen').style.display = 'block';
+      el('playerName').value = '';
+    });
+
+    // QR-code genereren, vul hier je live URL in na upload!
+    QRCode.toDataURL('https://jouwgebruikersnaam.github.io/batterijspel/').then(url => {
+      el('qrCode').src = url;
+    });
+
+  </script>
+</body>
+</html>
